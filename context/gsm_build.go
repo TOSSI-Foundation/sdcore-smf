@@ -8,11 +8,14 @@ package context
 
 import (
 	"encoding/hex"
+	"net"
 
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/nas/v2/nasConvert"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/nas/v2/nasType"
+	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/qos"
 	errors "github.com/omec-project/smf/smferrors"
 )
@@ -89,7 +92,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	pDUSessionEstablishmentAccept.DNN.SetLen(uint8(len(dnn)))
 	pDUSessionEstablishmentAccept.SetDNN(dnn)
 
-	if smContext.ProtocolConfigurationOptions.DNSIPv4Request || smContext.ProtocolConfigurationOptions.DNSIPv6Request || smContext.ProtocolConfigurationOptions.IPv4LinkMTURequest {
+	if smContext.ProtocolConfigurationOptions.DNSIPv4Request || smContext.ProtocolConfigurationOptions.DNSIPv6Request || smContext.ProtocolConfigurationOptions.IPv4LinkMTURequest || smContext.ProtocolConfigurationOptions.PCSCFIPv4Request {
 		pDUSessionEstablishmentAccept.ExtendedProtocolConfigurationOptions = nasType.NewExtendedProtocolConfigurationOptions(
 			nasMessage.PDUSessionEstablishmentAcceptExtendedProtocolConfigurationOptionsType,
 		)
@@ -116,6 +119,23 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 			err := protocolConfigurationOptions.AddIPv4LinkMTU(smContext.DNNInfo.MTU)
 			if err != nil {
 				smContext.SubGsmLog.Warnln("Error while adding MTU: ", err)
+			}
+		}
+
+		// IPv4 P-CSCF (IMS discovery, container 0x000C). The P-CSCF address is
+		// SMF-local static config (smfcfg.yaml pcscfInfos.ipv4) and points at the
+		// IMS P-CSCF (here: the Kamailio P-CSCF fronting SD-Core).
+		if smContext.ProtocolConfigurationOptions.PCSCFIPv4Request {
+			pcscfIPStr := factory.SmfConfig.Configuration.PCSCFInfo.IPv4Addr
+			pcscfIP := net.ParseIP(pcscfIPStr)
+			if pcscfIP == nil {
+				smContext.SubGsmLog.Warnln("P-CSCF requested but config pcscfInfos.ipv4 is empty/invalid:", pcscfIPStr)
+			} else {
+				if err := protocolConfigurationOptions.AddPCSCFIPv4Address(pcscfIP); err != nil {
+					smContext.SubGsmLog.Warnln("Error while adding P-CSCF IPv4 Addr: ", err)
+				} else {
+					smContext.SubGsmLog.Infof("Added P-CSCF IPv4 %s to PCO", pcscfIPStr)
+				}
 			}
 		}
 
@@ -189,17 +209,40 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 
 	pDUSessionModificationCommand.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
 	pDUSessionModificationCommand.SetPDUSessionID(uint8(smContext.PDUSessionID))
-	pDUSessionModificationCommand.SetPTI(smContext.Pti)
+	// Network-initiated PDU Session Modification (dedicated bearer from PCF): the PTI
+	// MUST be "no procedure transaction identity assigned" (0). Reusing the UE
+	// establishment PTI (smContext.Pti, non-zero) made the UE reject the command with
+	// 5GSM cause #47 PTI mismatch (0x2f) -> no dedicated bearer -> VoNR SIP 580.
+	pDUSessionModificationCommand.SetPTI(0x00)
 	pDUSessionModificationCommand.SetMessageType(nas.MsgTypePDUSessionModificationCommand)
-	// pDUSessionModificationCommand.SetQosRule()
-	// pDUSessionModificationCommand.AuthorizedQosRules.SetLen()
-	// pDUSessionModificationCommand.SessionAMBR.SetSessionAMBRForDownlink([2]uint8{0x11, 0x11})
-	// pDUSessionModificationCommand.SessionAMBR.SetSessionAMBRForUplink([2]uint8{0x11, 0x11})
-	// pDUSessionModificationCommand.SessionAMBR.SetUnitForSessionAMBRForDownlink(10)
-	// pDUSessionModificationCommand.SessionAMBR.SetUnitForSessionAMBRForUplink(10)
-	// pDUSessionModificationCommand.SessionAMBR.SetLen(uint8(len(pDUSessionModificationCommand.SessionAMBR.Octet)))
+	// Authorized QoS Rules + Flow Descriptions for the added/modified dedicated
+	// bearer. Without these the UE forms the bearer at N2 (DRB) but has no rule to
+	// bind its media -> "a=curr:qos local none" -> SIP 580 Precondition Failure.
+	if len(smContext.SmPolicyUpdates) > 0 {
+		qoSRules := qos.BuildQosRules(smContext.SmPolicyUpdates[0])
+		dbgBytes, dbgErr := qoSRules.MarshalBinary()
+		logger.PduSessLog.Warnf("QOSDBG-NAS modify: nRules=%d ruleBytes=%d err=%v ruleHex=%x", len(qoSRules), len(dbgBytes), dbgErr, dbgBytes)
+		if qosRulesBytes, err := qoSRules.MarshalBinary(); err == nil && len(qosRulesBytes) > 0 {
+			pDUSessionModificationCommand.AuthorizedQosRules = nasType.NewAuthorizedQosRules(nasMessage.PDUSessionModificationCommandAuthorizedQosRulesType)
+			pDUSessionModificationCommand.AuthorizedQosRules.SetLen(uint16(len(qosRulesBytes)))
+			pDUSessionModificationCommand.SetQosRule(qosRulesBytes)
+		}
+		authQfd := qos.BuildAuthorizedQosFlowDescriptions(smContext.SmPolicyUpdates[0])
+		if authQfd != nil {
+			logger.PduSessLog.Warnf("QOSDBG-NAS modify: flowDescLen=%d flowHex=%x", authQfd.IeLen, authQfd.Content)
+		} else {
+			logger.PduSessLog.Warnf("QOSDBG-NAS modify: flowDesc is NIL")
+		}
+		if authQfd != nil && authQfd.IeLen > 0 {
+			pDUSessionModificationCommand.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
+			pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetLen(authQfd.IeLen)
+			pDUSessionModificationCommand.SetQoSFlowDescriptions(authQfd.Content)
+		}
+	}
 
-	return m.PlainNasEncode()
+	dbgNas, dbgNasErr := m.PlainNasEncode()
+	logger.GsmLog.Warnf("SMFDBG2-MODCMD BuildGSMPDUSessionModificationCommand supi=%s pduSessId=%d encodedNasLen=%d err=%v", smContext.Supi, smContext.PDUSessionID, len(dbgNas), dbgNasErr)
+	return dbgNas, dbgNasErr
 }
 
 func BuildGSMPDUSessionReleaseReject(smContext *SMContext) ([]byte, error) {

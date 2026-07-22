@@ -72,6 +72,14 @@ type Configuration struct {
 	EnableDbStore            bool              `yaml:"enableDBStore,omitempty"`
 	EnableUpfAdapter         bool              `yaml:"enableUPFAdapter,omitempty"`
 	ULCL                     bool              `yaml:"ulcl,omitempty"`
+	PCSCFInfo                PCSCFInfo         `yaml:"pcscfInfos,omitempty"`
+}
+
+// PCSCFInfo carries the P-CSCF address the SMF returns to the UE in the PDU
+// Session Establishment Accept PCO (container 0x000C) for IMS (VoNR) discovery.
+type PCSCFInfo struct {
+	IPv4Addr string `yaml:"ipv4,omitempty"`
+	IPv6Addr string `yaml:"ipv6,omitempty"`
 }
 
 type StaticIpInfo struct {
