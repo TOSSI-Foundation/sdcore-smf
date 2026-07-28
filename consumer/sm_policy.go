@@ -28,6 +28,14 @@ func SendSMPolicyAssociationCreate(smContext *smf_context.SMContext) (*models.Sm
 	smPolicyData := models.SmPolicyContextData{}
 
 	smPolicyData.Supi = smContext.Supi
+	// Forward the GPSI (msisdn-<msisdn>) so PCF stores ue.Gpsi and can bind the IMS
+	// Rx/N5 app-session to the RIGHT subscriber by gpsi. Without this ue.Gpsi is empty
+	// and SessionBinding falls back to the first UE -> both phones bound to one supi.
+	if smContext.Gpsi != "" {
+		smPolicyData.Gpsi = openapi.PtrString(smContext.Gpsi)
+	}
+	logger.PduSessLog.Infof("SMFDBG2-SMPOL supi[%s] gpsi[%s] ipv4[%v] pdusess[%d]",
+		smContext.Supi, smContext.Gpsi, smContext.PDUAddress, smContext.PDUSessionID)
 	smPolicyData.PduSessionId = smContext.PDUSessionID
 	smPolicyData.NotificationUri = fmt.Sprintf("%s://%s:%d/nsmf-callback/sm-policies/%s",
 		smf_context.SMF_Self().URIScheme,

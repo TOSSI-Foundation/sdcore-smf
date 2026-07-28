@@ -85,6 +85,14 @@ func getRoutes() []Route {
 			HTTPSmPolicyUpdateNotification,
 		},
 		{
+			// IMS: the SD-Core PCF posts AF/N5-triggered SM-policy updates to the
+			// bare NotificationUri (no "/update" suffix), so route it too.
+			"SmPolicyUpdateNotificationBare",
+			http.MethodPost,
+			"/sm-policies/:smContextRef",
+			HTTPSmPolicyUpdateNotification,
+		},
+		{
 			"SmPolicyControlTerminationRequestNotification",
 			http.MethodPost,
 			"/sm-policies/:smContextRef/terminate",
