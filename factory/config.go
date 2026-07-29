@@ -72,6 +72,15 @@ type Configuration struct {
 	EnableDbStore            bool              `yaml:"enableDBStore,omitempty"`
 	EnableUpfAdapter         bool              `yaml:"enableUPFAdapter,omitempty"`
 	ULCL                     bool              `yaml:"ulcl,omitempty"`
+	Urr                      *Urr              `yaml:"urr,omitempty"`
+}
+
+// Urr configures the Usage Reporting Rule the SMF attaches to downlink PDRs
+// (volume metering + quota enforcement at the UPF). Values are in bytes.
+type Urr struct {
+	Enable               bool   `yaml:"enable,omitempty"`
+	VolumeThresholdBytes uint64 `yaml:"volumeThresholdBytes,omitempty"`
+	VolumeQuotaBytes     uint64 `yaml:"volumeQuotaBytes,omitempty"`
 }
 
 type StaticIpInfo struct {
