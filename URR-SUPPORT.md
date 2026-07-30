@@ -357,20 +357,70 @@ quota. Identity that matters is the **SUPI** (authenticated via the SIM), not th
 loophole lives in the adapter's deletion-response handler. The Usage Report **survives the
 upf-adapter** round-trip (verified on the wire).
 
-### 9.4 Verification — tested end-to-end with eUPF (cap = 200 MB)
+### 9.4 Report handling — what the SMF does with a Usage Report now
 
-1. **Fresh attach** (SUPI 07500, no prior usage) → eUPF `urr_map` shows `vol_quota = 200 MB`.
-2. Download **132.6 MB** → session volume climbs to 132.6 MB.
-3. **Graceful deregister** (`nr-cli deregister switch-off` = airplane mode) → SMF log:
-   `URR deletion report: supi=imsi-…07500 usageReports=1 volume=139072792` then
-   `URR accounting: … subscriber total=139072792`; Mongo `smf.data.subUsage` =
-   `{supi: imsi-…07500, usedBytes: 139072792}` (132.6 MB).
-4. **Re-attach** (same SUPI, **new IP** `…254.42`) → eUPF `urr_map` shows
-   `vol_quota = 67.4 MB` (= 200 − 132.6), **not** a fresh 200 MB.
-5. Drive traffic → caps at `used=67.4 MB / quota=67.4 MB flags=3 → CAPPED`, i.e. lifetime
-   total = 132.6 + 67.4 = **200 MB = the cap**. The airplane-mode toggle bought **0** extra data.
+When a URR Usage Report reaches the SMF — the **final** report inside a *Session Deletion
+Response* (the graceful-deregister path, live with `enableUPFAdapter: true`), or an **async**
+*Session Report Request* on the non-adapter path (threshold/quota hit):
 
-### 9.5 Notes / limits
+1. **Resolve the session** — `GetSMContextBySEID(SEID)` → SM context → its `SUPI`.
+2. **Extract volume** — sum `VolumeMeasurement().TotalVolume` across the message's
+   `UsageReport` IEs (fallback: uplink + downlink). The UPF reports the **cumulative**
+   session volume.
+3. **Credit the delta** — `CreditSessionUsage(supi, seid, cumulative)`:
+   `delta = cumulative − alreadyCreditedForThisSEID`, add `delta` to the SUPI's `usedBytes`
+   in Mongo (`smf.data.subUsage`), and remember the new cumulative for that SEID. Delta
+   tracking is why threshold → quota → final reports never double-count.
+4. **Acknowledge** — send the Session Report Response (`USAR` path) / let the Deletion
+   Response proceed.
+5. On deletion, `ClearSessionCredit(SEID)` drops the per-SEID tracker.
+
+Then at the **next** Session Establishment for that SUPI, `ActivateDlLinkPdr` reads
+`used = GetSubUsedBytes(supi)` and installs `quota = cap − used` (threshold clamped ≤ quota;
+if `used ≥ cap`, quota = 1 byte → caps immediately). The UPF enforces that quota in its
+datapath as before.
+
+> Before this change the report handler was a **stub** — it ACKed (or dropped) the report and
+> **discarded the usage**, so nothing persisted and every new session got a fresh full cap.
+
+### 9.5 Verification — tested end-to-end with eUPF
+
+**Base case (cap 200 MB):**
+
+1. Fresh attach (SUPI 07500) → eUPF `vol_quota = 200 MB`.
+2. Download 132.6 MB.
+3. Graceful deregister → SMF log `URR deletion report: … volume=139072792` then
+   `URR accounting: … subscriber total=139072792`; Mongo `usedBytes = 139072792` (132.6 MB).
+4. Re-attach (same SUPI, **new IP**) → eUPF `vol_quota = 67.4 MB` (= 200 − 132.6), not reset.
+5. Drive traffic → CAPPED at 67.4 MB → lifetime 200 MB. Airplane toggle bought **0** extra data.
+
+**Rigorous matrix (cap 200 MB, real UEs):**
+
+| Test | Scenario | Result |
+|---|---|---|
+| A — repeated cycles | 1 UE, use + airplane ×2 | new IP each time; quota **200 → 145.4 → 90 MB** (monotonic, never resets) |
+| B — spend then toggle | use to CAPPED, then airplane | re-attach quota **0 MB**, download **0 bytes** → stays CAPPED |
+| C — multi-UE isolation | drive 07501 only, then airplane it | only 07501 charged (200 → 117.5 MB); 07500 stays exhausted (0); 07502 stays fresh (200) |
+
+### 9.6 Operations — top-up / clear / view
+
+Store: `smf.data.subUsage` in DB `sdcore_smf`. Changes apply on the UE's **next attach**
+(quota is installed at session establishment; an active session keeps its quota until it
+reconnects). Shorthand:
+`M(){ kubectl -n aether-5gc exec mongodb-0 -c mongodb -- mongosh sdcore_smf --quiet --eval "$1"; }`
+
+- **Grant +100 MB to one UE:**
+  `M 'db["smf.data.subUsage"].updateOne({supi:"imsi-208930100007500"},{$inc:{usedBytes:-104857600}})'`
+- **Full reset one UE (fresh full cap):**
+  `M 'db["smf.data.subUsage"].deleteOne({supi:"imsi-208930100007500"})'`
+- **Clear everyone:** `M 'db["smf.data.subUsage"].deleteMany({})'`
+- **View usage:**
+  `M 'db["smf.data.subUsage"].find({},{_id:0}).forEach(d=>print(d.supi+" = "+(d.usedBytes/1048576).toFixed(1)+" MB"))'`
+
+Raise the cap for **all** subscribers via `configuration.urr.volumeQuotaBytes` in the `smf`
+configmap (needs an SMF restart).
+
+### 9.7 Notes / limits
 
 - The per-SEID delta tracker is in-memory; an SMF restart mid-session loses it (the next
   report would re-credit that session's cumulative). Persisted per-SUPI totals survive
