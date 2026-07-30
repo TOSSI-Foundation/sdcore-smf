@@ -635,6 +635,27 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 		return
 	}
 
+	// Credit the final URR Usage Report (total volume for this session) to the
+	// subscriber before the session is torn down, then drop per-session tracking.
+	// This is the report that fires on a graceful deregister (airplane mode), so
+	// the used bytes survive to the next attach.
+	if len(rsp.UsageReport) > 0 {
+		var reported uint64
+		for _, ur := range rsp.UsageReport {
+			if vm, verr := ur.VolumeMeasurement(); verr == nil && vm != nil {
+				if vm.TotalVolume > 0 {
+					reported += vm.TotalVolume
+				} else {
+					reported += vm.UplinkVolume + vm.DownlinkVolume
+				}
+			}
+		}
+		if reported > 0 {
+			smf_context.CreditSessionUsage(smContext.Supi, SEID, reported)
+		}
+	}
+	smf_context.ClearSessionCredit(SEID)
+
 	if causeValue == ie.CauseRequestAccepted {
 		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
 			upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
@@ -687,6 +708,34 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+
+	// URR usage accounting: credit this session's reported volume to the
+	// subscriber's persistent total, so a re-attached UE (new session/IP) resumes
+	// from its used quota instead of resetting. UPF reports cumulative session
+	// volume; CreditSessionUsage credits only the delta.
+	if len(req.UsageReport) > 0 {
+		var reported uint64
+		for _, ur := range req.UsageReport {
+			if vm, verr := ur.VolumeMeasurement(); verr == nil && vm != nil {
+				if vm.TotalVolume > 0 {
+					reported += vm.TotalVolume
+				} else {
+					reported += vm.UplinkVolume + vm.DownlinkVolume
+				}
+			}
+		}
+		if reported > 0 {
+			smf_context.CreditSessionUsage(smContext.Supi, SEID, reported)
+		}
+	}
+
+	// A usage-report-only Session Report Request still needs a response (the DLDR
+	// branch below sends its own). Without this the UPF would retransmit.
+	if req.ReportType != nil && req.ReportType.HasUSAR() && !req.ReportType.HasDLDR() {
+		if err := pfcp_message.SendPfcpSessionReportResponse(msg.RemoteAddr, ie.CauseRequestAccepted, smf_context.PFCPSRRspFlags{}, seqFromUPF, SEID); err != nil {
+			logger.PfcpLog.Errorf("failed to send PFCP Session Report Response (usage): %+v", err)
+		}
+	}
 
 	if smContext.UpCnxState == models.UPCNXSTATE_DEACTIVATED {
 		if req.ReportType.HasDLDR() {

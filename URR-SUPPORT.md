@@ -316,6 +316,64 @@ URR).
 
 - Make the threshold/quota values configurable via `smfcfg.yaml` (currently constants).
 - Attach URRs to **uplink** PDRs as well (currently downlink only).
-- Handle the UPF → SMF **Session Report Request (Usage Report)** at the SMF (ACK + record usage);
-  reference free5gc `internal/context/pfcp_reports.go`.
+- ~~Handle the UPF → SMF **Session Report Request (Usage Report)** at the SMF (ACK + record usage).~~
+  **Done — see §9 (per-subscriber accounting).**
 - Optional **time**-based measurement / thresholds (TIMTH) in addition to volume.
+
+---
+
+## 9. Per-subscriber persistent accounting (close the cross-session reset)
+
+### 9.1 The problem
+
+The URR enforces a quota **per PDU session** — its counter starts at 0 every time a
+session is created. On its own that means a subscriber can **reset their data cap by
+re-attaching** (airplane mode off/on, or any new session): new session → new URR → fresh
+quota. Identity that matters is the **SUPI** (authenticated via the SIM), not the UE IP
+(which is ephemeral and changes on re-attach), so accounting must be keyed by SUPI.
+
+### 9.2 What it does
+
+- Keeps a running **used-bytes total per SUPI**, persisted in Mongo (`sdcore_smf` DB,
+  collection `smf.data.subUsage`), updated from the URR **Usage Reports** the UPF sends.
+- At session establishment installs **`quota = cap − alreadyUsed`** instead of the full
+  cap, so a re-attached UE resumes from its usage. If already exhausted, installs a
+  1-byte quota (caps immediately).
+- The UPF reports the **cumulative** session volume; accounting credits only the **delta**
+  since the last report for that SEID (tracked in-memory), so threshold → quota → final
+  reports never double-count.
+
+### 9.3 Files changed / added
+
+| File | Change |
+|---|---|
+| `context/urr_usage.go` (new) | per-SUPI store: `GetSubUsedBytes`, `CreditSessionUsage` (delta-safe), `ClearSessionCredit`; Mongo-backed with an in-memory fallback |
+| `context/datapath.go` | `ActivateDlLinkPdr` installs `quota = cap − GetSubUsedBytes(supi)` (threshold clamped ≤ quota) |
+| `pfcp/adapter/adapter.go` | `HandlePfcpSessionDeletionResponse` parses the **final** Usage Report `VolumeMeasurement` and credits the SUPI (this is the live path — `enableUPFAdapter: true`; it's the report that fires on graceful deregister) |
+| `pfcp/handler/handler.go` | non-adapter path: `HandlePfcpSessionReportRequest` parses async Usage Reports + credits, and now sends a Session Report Response for usage-only (`USAR`) reports |
+
+**Note:** with `enableUPFAdapter: true`, the SMF processes PFCP responses in
+`pfcp/adapter/adapter.go`, not the udp `pfcp/handler` — so the crediting that closes the
+loophole lives in the adapter's deletion-response handler. The Usage Report **survives the
+upf-adapter** round-trip (verified on the wire).
+
+### 9.4 Verification — tested end-to-end with eUPF (cap = 200 MB)
+
+1. **Fresh attach** (SUPI 07500, no prior usage) → eUPF `urr_map` shows `vol_quota = 200 MB`.
+2. Download **132.6 MB** → session volume climbs to 132.6 MB.
+3. **Graceful deregister** (`nr-cli deregister switch-off` = airplane mode) → SMF log:
+   `URR deletion report: supi=imsi-…07500 usageReports=1 volume=139072792` then
+   `URR accounting: … subscriber total=139072792`; Mongo `smf.data.subUsage` =
+   `{supi: imsi-…07500, usedBytes: 139072792}` (132.6 MB).
+4. **Re-attach** (same SUPI, **new IP** `…254.42`) → eUPF `urr_map` shows
+   `vol_quota = 67.4 MB` (= 200 − 132.6), **not** a fresh 200 MB.
+5. Drive traffic → caps at `used=67.4 MB / quota=67.4 MB flags=3 → CAPPED`, i.e. lifetime
+   total = 132.6 + 67.4 = **200 MB = the cap**. The airplane-mode toggle bought **0** extra data.
+
+### 9.5 Notes / limits
+
+- The per-SEID delta tracker is in-memory; an SMF restart mid-session loses it (the next
+  report would re-credit that session's cumulative). Persisted per-SUPI totals survive
+  restarts. Abrupt (non-graceful) session loss isn't credited until a report arrives.
+- This is the lightweight, SMF-native equivalent of CHF/OCS charging (no CHF NF or Nchf
+  client needed); reach for a real **CHF** only when rating/billing/prepaid balances are required.
