@@ -73,7 +73,13 @@ func CommitSessionRulesUpdate(smCtxtPolData *SmCtxtPolicyData, update *SessRules
 		}
 	}
 
-	// Set Active Rule
-	smCtxtPolData.SmCtxtSessionRules.ActiveRule = update.ActiveSessRule
-	smCtxtPolData.SmCtxtSessionRules.ActiveRuleName = update.activeRuleName
+	// Set Active Rule — ONLY when this update actually carries one. A PCC-rule/flow-only
+	// update (Rx/N5 voice-bearer add, or a BYE del) has ActiveSessRule==nil; the old code
+	// wiped the established ActiveRule (and its PDU-session AMBR) to nil, so the NEXT N2
+	// modify aborted with "no PDU Session AMBR" -> only the first call worked, then a
+	// re-attach (airplane toggle) was needed to rebuild the session rule.
+	if update.ActiveSessRule != nil {
+		smCtxtPolData.SmCtxtSessionRules.ActiveRule = update.ActiveSessRule
+		smCtxtPolData.SmCtxtSessionRules.ActiveRuleName = update.activeRuleName
+	}
 }

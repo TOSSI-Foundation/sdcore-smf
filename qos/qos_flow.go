@@ -82,14 +82,29 @@ type QosFlowsUpdate struct {
 	add, mod, del map[string]*models.QosData
 }
 
+// SMFDBG2: additive debug helper - counts of add/mod/del Qos flows.
+func (u *QosFlowsUpdate) DbgCounts() (int, int, int) {
+	if u == nil {
+		return 0, 0, 0
+	}
+	return len(u.add), len(u.mod), len(u.del)
+}
+
 func GetQosFlowIdFromQosId(qosId string) uint8 {
+	// PCF app-session QosData use the "QosId-<n>" form; map them to a dedicated
+	// QFI range (offset by 10) so they do not collide with the default session
+	// flows (plain-integer QosIds -> QFI 1..9). Plain integers pass through.
+	if suf, ok := strings.CutPrefix(qosId, "QosId-"); ok {
+		if n, err := strconv.Atoi(suf); err == nil {
+			return uint8(n + 10)
+		}
+	}
 	id, err := strconv.Atoi(qosId)
 	if err != nil {
 		logger.CtxLog.Errorf("string can not be converted to integer: %+v", err)
 		return 0
-	} else {
-		return uint8(id)
 	}
+	return uint8(id)
 }
 
 // Build Qos Flow Description to be sent to UE
@@ -156,6 +171,13 @@ func (d *QosFlowDescriptionsAuthorized) BuildAddQosFlowDescFromQoSDesc(qosData *
 		qfd.addQosFlowRateParam(rate, QFDParameterIdGfbrDl)
 	}
 
+	mbrU, _ := getNullableString(qosData.MaxbrUl)
+	mbrD, _ := getNullableString(qosData.MaxbrDl)
+	gbrU, _ := getNullableString(qosData.GbrUl)
+	gbrD, _ := getNullableString(qosData.GbrDl)
+	logger.QosLog.Warnf("QOSDBG-FLOW qfi=%d 5qi=%d mbrUl=[%s] mbrDl=[%s] gbrUl=[%s] gbrDl=[%s]",
+		GetQosFlowIdFromQosId(qosData.QosId), qosData.GetVar5qi(), mbrU, mbrD, gbrU, gbrD)
+
 	// Set E-Bit of QFD for the "create new QoS flow description" operation
 	qfd.SetQFDEBitCreateNewQFD()
 
@@ -183,8 +205,8 @@ func GetBitRate(sBitRate string) (val uint16, unit uint8) {
 		return 0, QFBitRate1Mbps
 	}
 
-	// rate
-	if rate, err := strconv.Atoi(sl[0]); err != nil {
+	// rate (PCF emits float-formatted values e.g. "64.000000 Kbps"; parse as float)
+	if rate, err := strconv.ParseFloat(sl[0], 64); err != nil {
 		logger.QosLog.Errorf("invalid bit rate [%v]", sBitRate)
 	} else {
 		val = uint16(rate)
@@ -292,6 +314,7 @@ func GetQosFlowDescUpdate(pcfQosData *map[string]models.QosData, ctxtQosData map
 
 	// Iterate through pcf qos data to identify find add/mod/del qos flows
 	for name, pcfQF := range *pcfQosData {
+		logger.QosLog.Warnf("SMF-DBG rx-qos name=%s 5qi=%d qosId=%s", name, pcfQF.GetVar5qi(), pcfQF.QosId)
 		qosData := pcfQF
 		// if pcfQF is null then rule is deleted
 		if qosData.GetQosId() == "" {
@@ -304,6 +327,14 @@ func GetQosFlowDescUpdate(pcfQosData *map[string]models.QosData, ctxtQosData map
 			update.add[name] = &qosData
 		} else if GetQosDataChanges(&qosData, ctxtQF) {
 			update.mod[name] = &qosData
+		}
+	}
+
+	// Flows in SM context but ABSENT from the received decision => deleted.
+	for name, ctxtQF := range ctxtQosData {
+		if _, present := (*pcfQosData)[name]; !present {
+			q := *ctxtQF
+			update.del[name] = &q
 		}
 	}
 

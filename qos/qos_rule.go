@@ -133,8 +133,20 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 	// Rules to be modified
 	// TODO
 
-	// Rules to be deleted
-	// TODO
+	// Rules to be deleted -> emit a Delete-existing-QoS-rule (op-code 2, no packet
+	// filters). Needed so call-end (BYE) tears the voice rule down on the UE AND (via
+	// the del-detection above + CommitPccRulesUpdate) clears it from SM context, so the
+	// next call re-adds it cleanly instead of seeing add=0.
+	if pccRulesUpdate != nil {
+		for pccRuleName := range pccRulesUpdate.del {
+			qRule := QosRule{
+				Identifier:    GetQosRuleIdFromPccRuleId(pccRuleName),
+				OperationCode: OperationCodeDeleteExistingQoSRule,
+			}
+			logger.QosLog.Warnf("QOSDBG-RULE DELETE ruleId=%d pccRule=%s", qRule.Identifier, pccRuleName)
+			qosRules = append(qosRules, qRule)
+		}
+	}
 	return qosRules
 }
 
@@ -152,6 +164,8 @@ func BuildAddQoSRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosData
 	}
 
 	qRule.BuildPacketFilterListFromPccRule(pccRule)
+	logger.QosLog.Warnf("QOSDBG-RULE ruleId=%d qfi=%d dqr=%d op=%d prec=%d nPF=%d nFlowInfos=%d",
+		qRule.Identifier, qRule.QFI, qRule.DQR, qRule.OperationCode, qRule.Precedence, len(qRule.PacketFilterList), len(pccRule.FlowInfos))
 
 	return &qRule
 }
@@ -164,6 +178,16 @@ func btou(b bool) uint8 {
 }
 
 func GetQosRuleIdFromPccRuleId(pccRuleId string) uint8 {
+	// PCF dedicated PCC rules use the "PccRuleId-<n>" form; strconv.Atoi fails on it
+	// and returned 0, which is a RESERVED/invalid QoS Rule Identifier -> the UE rejects
+	// the rule and cannot bind its media to the dedicated bearer -> SIP 580 Precondition
+	// Failure. Map them to a non-zero dedicated range (offset by 10) that will not
+	// collide with the default session rules (plain-integer ids 1..9).
+	if suf, ok := strings.CutPrefix(pccRuleId, "PccRuleId-"); ok {
+		if id, err := strconv.Atoi(suf); err == nil {
+			return uint8(id + 10)
+		}
+	}
 	if id, err := strconv.Atoi(pccRuleId); err != nil {
 		// TODO: Error Log
 		return 0
@@ -174,13 +198,39 @@ func GetQosRuleIdFromPccRuleId(pccRuleId string) uint8 {
 
 func (q *QosRule) BuildPacketFilterListFromPccRule(pccRule *models.PccRule) {
 	pfList := []PacketFilter{}
+	seen := map[string]int{}
 
-	// Iterate through
+	// Iterate through. A media flow arrives from the PCF as two FlowInfos that are
+	// reverses of each other (downlink "peer->UE" and uplink "UE->peer"). Emitting both
+	// as separate packet filters yields two filters with identical component values ->
+	// UE rejects with 5GSM cause #44 "semantic errors in packet filter(s)" (0x2c). So
+	// collapse a flow and its reverse into a single BIDIRECTIONAL filter. Also assign a
+	// unique 4-bit packet-filter identifier (1..15) since the PCF PackFiltId is not
+	// parseable and all filters otherwise get id 0 (cause #45 syntactical error 0x2d).
 	for _, flow := range pccRule.FlowInfos {
+		key := canonicalFlowKey(flow.GetFlowDescription())
+		if idx, ok := seen[key]; ok {
+			pfList[idx].Direction = PacketFilterDirectionBidirectional
+			continue
+		}
 		pf := GetPacketFilterFromFlowInfo(&flow)
+		pf.Identifier = uint8((len(pfList) % 15) + 1)
+		seen[key] = len(pfList)
 		pfList = append(pfList, pf)
 	}
 	q.PacketFilterList = pfList
+}
+
+// canonicalFlowKey returns a direction-agnostic key for an IPFilterRule flow
+// description so a flow and its reverse map to the same key.
+func canonicalFlowKey(flowDesc string) string {
+	ipf := DecodeFlowDescToIPFilters(flowDesc)
+	a := ipf.sAddrv4.addr + ":" + ipf.sPort
+	b := ipf.dAddrv4.addr + ":" + ipf.dPort
+	if a > b {
+		a, b = b, a
+	}
+	return ipf.protoId + "|" + a + "|" + b
 }
 
 func GetPacketFilterFromFlowInfo(flowInfo *models.FlowInformation) PacketFilter {
@@ -191,6 +241,8 @@ func GetPacketFilterFromFlowInfo(flowInfo *models.FlowInformation) PacketFilter 
 
 	// Fill PF component contents
 	pf.GetPfContent(flowInfo.GetFlowDescription())
+	logger.QosLog.Warnf("QOSDBG-PF pfId=%d dir=%d flowDir=%v desc=[%s] nComp=%d",
+		pf.Identifier, pf.Direction, flowInfo.GetFlowDirection(), flowInfo.GetFlowDescription(), len(pf.Content))
 
 	return *pf
 }
@@ -312,6 +364,9 @@ func (pf *PacketFilter) GetPfContent(flowDesc string) {
 	pfcList := []PacketFilterComponent{}
 
 	ipf := DecodeFlowDescToIPFilters(flowDesc)
+	logger.QosLog.Warnf("QOSDBG-IPF desc=[%s] proto=[%s] remoteAddr=[%s/%s] remotePort=[%s] remoteRange=[%s-%s] localAddr=[%s/%s] localPort=[%s] localRange=[%s-%s] matchAll=%t",
+		flowDesc, ipf.protoId, ipf.sAddrv4.addr, ipf.sAddrv4.mask, ipf.sPort, ipf.sPortRange.lowLimit, ipf.sPortRange.highLimit,
+		ipf.dAddrv4.addr, ipf.dAddrv4.mask, ipf.dPort, ipf.dPortRange.lowLimit, ipf.dPortRange.highLimit, ipf.IsMatchAllIPFilter())
 
 	// Make Packet Filter Component from decoded IPFilters
 
@@ -325,6 +380,18 @@ func (pf *PacketFilter) GetPfContent(flowDesc string) {
 		pf.ContentLength += 1
 		pf.Content = pfcList
 		return
+	}
+
+	// The IPFilterRule is written network-side (source->dest). 5G NAS packet filters
+	// use local(UE)/remote(peer) and this code maps remote=source, local=dest, which
+	// is only correct for a DOWNLINK flow (network->UE). For an UPLINK flow (UE->network)
+	// the UE is the source, so without swapping, local would wrongly be the peer and the
+	// UE cannot bind its uplink media -> VoNR precondition fails (SIP 580). Swap so local
+	// is always the UE side.
+	if pf.Direction == PacketFilterDirectionUplink {
+		ipf.sAddrv4, ipf.dAddrv4 = ipf.dAddrv4, ipf.sAddrv4
+		ipf.sPort, ipf.dPort = ipf.dPort, ipf.sPort
+		ipf.sPortRange, ipf.dPortRange = ipf.dPortRange, ipf.sPortRange
 	}
 
 	// Protocol identifier/Next header type
@@ -351,11 +418,15 @@ func (pf *PacketFilter) GetPfContent(flowDesc string) {
 		pf.ContentLength += len
 	}
 
-	// Local Addr
-	if pfc, len := buildPFCompAddr(true, ipf.dAddrv4); pfc != nil {
-		pfcList = append(pfcList, *pfc)
-		pf.ContentLength += len
-	}
+	// Local Addr: intentionally OMITTED. Standard VoLTE/VoNR UE packet filters do not
+	// carry an explicit local IPv4 address (the local side is implicitly the UE's own
+	// assigned address); including it made the UE reject the rule with 5GSM cause #44
+	// "semantic errors in packet filter(s)" (0x2c). The local PORT + remote addr/port +
+	// protocol uniquely identify the media flow.
+	// if pfc, len := buildPFCompAddr(true, ipf.dAddrv4); pfc != nil {
+	// 	pfcList = append(pfcList, *pfc)
+	// 	pf.ContentLength += len
+	// }
 
 	// Local Port
 	if pfc, len := buildPFCompPort(true, ipf.dPort); pfc != nil {
