@@ -1,4 +1,4 @@
-# SMF URR (Usage Reporting) support — feature add-on
+# SMF URR (Usage Reporting) support - feature add-on
 
 This document describes the addition of **URR (Usage Reporting Rule)** support to the SD-Core SMF
 (`omec-project/smf`), enabling the SMF to instruct the UPF (over PFCP/N4) to **meter** per-session
@@ -6,25 +6,25 @@ traffic and **enforce volume quotas**.
 
 - **Base:** `omec-project/smf` @ tag **`v4.1.0`** (the commit behind the deployed `rel-4.1.0` image).
 - **Reference implementation:** `free5gc/smf` @ **`v1.4.5`** (which has full URR support).
-- **Commit:** `e0787fe` — *"feat: implement URR (usage reporting) support in the SMF"*.
-- **Author:** Shiva-Marshall.
+- **Commit:** `e0787fe` - *"feat: implement URR (usage reporting) support in the SMF"*.
+- **Author:** TOSSI Foundation.
 
 ---
 
 ## 1. Why this was needed
 
-Before this change, the SD-Core SMF had URR as a **bare stub** — across the entire codebase URR
+Before this change, the SD-Core SMF had URR as a **bare stub** - across the entire codebase URR
 appeared in exactly two places:
 
 ```go
 // context/pfcp_rules.go (before)
 type PDR struct { ... URR *URR ... }   // a field on the PDR
-type URR struct{}                       // an EMPTY struct — no fields
+type URR struct{}                       // an EMPTY struct - no fields
 ```
 
 There was **no** `CreateURR` IE builder, nothing that populated the `URR` field, and no charging /
 usage-reporting logic. So the SMF **never installed a URR on any UPF**. Consequently a URR-capable
-UPF (e.g. **eUPF**) could not be exercised end-to-end — every PDR the SMF installed carried
+UPF (e.g. **eUPF**) could not be exercised end-to-end - every PDR the SMF installed carried
 `Urr1Id = 0`.
 
 This is a *stripped* stub: SD-Core's SMF is forked from free5gc's SMF, which **does** implement URR;
@@ -63,11 +63,11 @@ UE ── DL data ──▶ eUPF ──(meter into URR)──▶ compare vs thre
 
 ---
 
-## 3. Files changed / added — exact code
+## 3. Files changed / added - exact code
 
 Five files. Each snippet below is the exact change.
 
-### 3.1 `context/pfcp_rules.go` — flesh out the URR struct + defaults
+### 3.1 `context/pfcp_rules.go` - flesh out the URR struct + defaults
 
 Replaced the empty stub with real fields and added the default limits.
 
@@ -89,10 +89,10 @@ const (
 )
 ```
 
-The existing `PDR` struct already had a `URR *URR` field (line 30) — now it points to a populated
+The existing `PDR` struct already had a `URR *URR` field (line 30) - now it points to a populated
 struct instead of an empty one.
 
-### 3.2 `context/upf.go` — URR id allocation + constructor
+### 3.2 `context/upf.go` - URR id allocation + constructor
 
 The `UPF` struct already had an (unused) `urrIDGenerator` (initialised in `RetrieveUPFNodeByNodeID`
 as `idgenerator.NewGenerator(1, math.MaxUint32)`). Added a `urrID()` helper and an `AddURR()`
@@ -125,7 +125,7 @@ func (upf *UPF) AddURR() (*URR, error) {
 }
 ```
 
-### 3.3 `context/datapath.go` — attach a URR to each downlink PDR
+### 3.3 `context/datapath.go` - attach a URR to each downlink PDR
 
 In `ActivateDlLinkPdr()`, right after the default QER is attached
 (`DLPDR.QER = append(DLPDR.QER, defQER)`), attach a new URR with the default limits.
@@ -145,7 +145,7 @@ if newURR, err := dpNode.UPF.AddURR(); err != nil {
 }
 ```
 
-### 3.4 `pfcp/message/build.go` — build & emit the PFCP `CreateURR`
+### 3.4 `pfcp/message/build.go` - build & emit the PFCP `CreateURR`
 
 Three edits in this file.
 
@@ -225,7 +225,7 @@ PDNType
 ```
 
 These IEs pass **unchanged** through the `upf-adapter` (it parses the message into go-pfcp's typed
-struct — which has a `CreateURR []*ie.IE` field — replaces only NodeID/F-SEID, and re-marshals), so
+struct - which has a `CreateURR []*ie.IE` field - replaces only NodeID/F-SEID, and re-marshals), so
 they reach eUPF intact.
 
 ---
@@ -250,7 +250,7 @@ docker run --rm -v "$PWD":/app -w /app golang:1.26.5-bookworm \
 
 ## 6. Deploy (replace the running SMF)
 
-Same loop used for eUPF — import into the RKE2 cluster's containerd and swap the deployment image:
+Same loop used for eUPF - import into the RKE2 cluster's containerd and swap the deployment image:
 
 ```bash
 docker save sdcore-smf:urr | sudo /var/lib/rancher/rke2/bin/ctr -n k8s.io images import -
@@ -261,12 +261,12 @@ kubectl -n aether-5gc rollout status deploy/smf
 # then re-associate (adapter → smf) and attach a fresh UE
 ```
 
-`enableUPFAdapter` stays `true` — the adapter is transparent to URR IEs, so no adapter change is
+`enableUPFAdapter` stays `true` - the adapter is transparent to URR IEs, so no adapter change is
 needed.
 
 ---
 
-## 7. Verification — tested end-to-end with eUPF
+## 7. Verification - tested end-to-end with eUPF
 
 Deployed over the running `rel-4.1.0` SD-Core, with eUPF as the UPF, and a UERANSIM UE.
 
@@ -301,11 +301,11 @@ PUT eupf:8080/api/v1/urr_map/1 {vol_quota:0}
 download → 5,000,000 bytes   ◀── resumed
 ```
 
-This is the full URR lifecycle — **measure → threshold/quota flag → enforce (block) → resume** —
+This is the full URR lifecycle - **measure → threshold/quota flag → enforce (block) → resume** -
 driven by a real, SMF-installed URR. It was impossible before this feature add (the SMF never sent a
 URR).
 
-> **Note — bugs this exposed in eUPF:** testing this end-to-end uncovered two real eUPF datapath bugs
+> **Note - bugs this exposed in eUPF:** testing this end-to-end uncovered two real eUPF datapath bugs
 > that no synthetic test had caught, because no SMF ever installed a URR: (F2) the URR id was never
 > written to the eBPF PDR map; (F3) the URR was not applied to SDF-filtered PDRs. Both are fixed in
 > the eUPF fork (see its `ENHANCEMENTS.md`, entries F2/F3). The SMF change is what made them findable.
@@ -317,7 +317,7 @@ URR).
 - Make the threshold/quota values configurable via `smfcfg.yaml` (currently constants).
 - Attach URRs to **uplink** PDRs as well (currently downlink only).
 - ~~Handle the UPF → SMF **Session Report Request (Usage Report)** at the SMF (ACK + record usage).~~
-  **Done — see §9 (per-subscriber accounting).**
+  **Done - see §9 (per-subscriber accounting).**
 - Optional **time**-based measurement / thresholds (TIMTH) in addition to volume.
 
 ---
@@ -326,7 +326,7 @@ URR).
 
 ### 9.1 The problem
 
-The URR enforces a quota **per PDU session** — its counter starts at 0 every time a
+The URR enforces a quota **per PDU session** - its counter starts at 0 every time a
 session is created. On its own that means a subscriber can **reset their data cap by
 re-attaching** (airplane mode off/on, or any new session): new session → new URR → fresh
 quota. Identity that matters is the **SUPI** (authenticated via the SIM), not the UE IP
@@ -336,7 +336,7 @@ quota. Identity that matters is the **SUPI** (authenticated via the SIM), not th
 
 - Keeps a running **used-bytes total per SUPI**, persisted in Mongo (`sdcore_smf` DB,
   collection `smf.data.subUsage`), updated from the URR **Usage Reports** the UPF sends.
-- At session establishment installs **`quota = cap − alreadyUsed`** instead of the full
+- At session establishment installs **`quota = cap - alreadyUsed`** instead of the full
   cap, so a re-attached UE resumes from its usage. If already exhausted, installs a
   1-byte quota (caps immediately).
 - The UPF reports the **cumulative** session volume; accounting credits only the **delta**
@@ -348,42 +348,42 @@ quota. Identity that matters is the **SUPI** (authenticated via the SIM), not th
 | File | Change |
 |---|---|
 | `context/urr_usage.go` (new) | per-SUPI store: `GetSubUsedBytes`, `CreditSessionUsage` (delta-safe), `ClearSessionCredit`; Mongo-backed with an in-memory fallback |
-| `context/datapath.go` | `ActivateDlLinkPdr` installs `quota = cap − GetSubUsedBytes(supi)` (threshold clamped ≤ quota) |
-| `pfcp/adapter/adapter.go` | `HandlePfcpSessionDeletionResponse` parses the **final** Usage Report `VolumeMeasurement` and credits the SUPI (this is the live path — `enableUPFAdapter: true`; it's the report that fires on graceful deregister) |
+| `context/datapath.go` | `ActivateDlLinkPdr` installs `quota = cap - GetSubUsedBytes(supi)` (threshold clamped ≤ quota) |
+| `pfcp/adapter/adapter.go` | `HandlePfcpSessionDeletionResponse` parses the **final** Usage Report `VolumeMeasurement` and credits the SUPI (this is the live path - `enableUPFAdapter: true`; it's the report that fires on graceful deregister) |
 | `pfcp/handler/handler.go` | non-adapter path: `HandlePfcpSessionReportRequest` parses async Usage Reports + credits, and now sends a Session Report Response for usage-only (`USAR`) reports |
 
 **Note:** with `enableUPFAdapter: true`, the SMF processes PFCP responses in
-`pfcp/adapter/adapter.go`, not the udp `pfcp/handler` — so the crediting that closes the
+`pfcp/adapter/adapter.go`, not the udp `pfcp/handler` - so the crediting that closes the
 loophole lives in the adapter's deletion-response handler. The Usage Report **survives the
 upf-adapter** round-trip (verified on the wire).
 
-### 9.4 Report handling — what the SMF does with a Usage Report now
+### 9.4 Report handling - what the SMF does with a Usage Report now
 
-When a URR Usage Report reaches the SMF — the **final** report inside a *Session Deletion
+When a URR Usage Report reaches the SMF - the **final** report inside a *Session Deletion
 Response* (the graceful-deregister path, live with `enableUPFAdapter: true`), or an **async**
 *Session Report Request* on the non-adapter path (threshold/quota hit):
 
-1. **Resolve the session** — `GetSMContextBySEID(SEID)` → SM context → its `SUPI`.
-2. **Extract volume** — sum `VolumeMeasurement().TotalVolume` across the message's
+1. **Resolve the session** - `GetSMContextBySEID(SEID)` → SM context → its `SUPI`.
+2. **Extract volume** - sum `VolumeMeasurement().TotalVolume` across the message's
    `UsageReport` IEs (fallback: uplink + downlink). The UPF reports the **cumulative**
    session volume.
-3. **Credit the delta** — `CreditSessionUsage(supi, seid, cumulative)`:
-   `delta = cumulative − alreadyCreditedForThisSEID`, add `delta` to the SUPI's `usedBytes`
+3. **Credit the delta** - `CreditSessionUsage(supi, seid, cumulative)`:
+   `delta = cumulative - alreadyCreditedForThisSEID`, add `delta` to the SUPI's `usedBytes`
    in Mongo (`smf.data.subUsage`), and remember the new cumulative for that SEID. Delta
    tracking is why threshold → quota → final reports never double-count.
-4. **Acknowledge** — send the Session Report Response (`USAR` path) / let the Deletion
+4. **Acknowledge** - send the Session Report Response (`USAR` path) / let the Deletion
    Response proceed.
 5. On deletion, `ClearSessionCredit(SEID)` drops the per-SEID tracker.
 
 Then at the **next** Session Establishment for that SUPI, `ActivateDlLinkPdr` reads
-`used = GetSubUsedBytes(supi)` and installs `quota = cap − used` (threshold clamped ≤ quota;
+`used = GetSubUsedBytes(supi)` and installs `quota = cap - used` (threshold clamped ≤ quota;
 if `used ≥ cap`, quota = 1 byte → caps immediately). The UPF enforces that quota in its
 datapath as before.
 
-> Before this change the report handler was a **stub** — it ACKed (or dropped) the report and
+> Before this change the report handler was a **stub** - it ACKed (or dropped) the report and
 > **discarded the usage**, so nothing persisted and every new session got a fresh full cap.
 
-### 9.5 Verification — tested end-to-end with eUPF
+### 9.5 Verification - tested end-to-end with eUPF
 
 **Base case (cap 200 MB):**
 
@@ -391,18 +391,18 @@ datapath as before.
 2. Download 132.6 MB.
 3. Graceful deregister → SMF log `URR deletion report: … volume=139072792` then
    `URR accounting: … subscriber total=139072792`; Mongo `usedBytes = 139072792` (132.6 MB).
-4. Re-attach (same SUPI, **new IP**) → eUPF `vol_quota = 67.4 MB` (= 200 − 132.6), not reset.
+4. Re-attach (same SUPI, **new IP**) → eUPF `vol_quota = 67.4 MB` (= 200 - 132.6), not reset.
 5. Drive traffic → CAPPED at 67.4 MB → lifetime 200 MB. Airplane toggle bought **0** extra data.
 
 **Rigorous matrix (cap 200 MB, real UEs):**
 
 | Test | Scenario | Result |
 |---|---|---|
-| A — repeated cycles | 1 UE, use + airplane ×2 | new IP each time; quota **200 → 145.4 → 90 MB** (monotonic, never resets) |
-| B — spend then toggle | use to CAPPED, then airplane | re-attach quota **0 MB**, download **0 bytes** → stays CAPPED |
-| C — multi-UE isolation | drive 07501 only, then airplane it | only 07501 charged (200 → 117.5 MB); 07500 stays exhausted (0); 07502 stays fresh (200) |
+| A - repeated cycles | 1 UE, use + airplane ×2 | new IP each time; quota **200 → 145.4 → 90 MB** (monotonic, never resets) |
+| B - spend then toggle | use to CAPPED, then airplane | re-attach quota **0 MB**, download **0 bytes** → stays CAPPED |
+| C - multi-UE isolation | drive 07501 only, then airplane it | only 07501 charged (200 → 117.5 MB); 07500 stays exhausted (0); 07502 stays fresh (200) |
 
-### 9.6 Operations — top-up / clear / view
+### 9.6 Operations - top-up / clear / view
 
 Store: `smf.data.subUsage` in DB `sdcore_smf`. Changes apply on the UE's **next attach**
 (quota is installed at session establishment; an active session keeps its quota until it

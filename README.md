@@ -6,89 +6,102 @@ Copyright 2019 free5GC.org
 
 SPDX-License-Identifier: Apache-2.0
 -->
-[![Go Report Card](https://goreportcard.com/badge/github.com/omec-project/smf)](https://goreportcard.com/report/github.com/omec-project/smf)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/omec-project/smf/badge)](https://scorecard.dev/viewer/?uri=github.com/omec-project/smf)
 
-# SMF
+# SD-Core SMF - with URR Support & Per-Subscriber Accounting *(enhanced release)*
 
-SMF is a session management function in 5G architecture and acts as the anchor
-point to communicate with UPF (User Plane Function). SD-Core SMF supports
-interaction with multiple UPFs. SMF supports handling dynamic slice
-configuration, removal and modification.
+The 5G **Session Management Function** (SMF), extended to install **URR (Usage Reporting
+Rules)** on the UPF and to track **per-subscriber data usage** across sessions - so a
+subscriber's data can be metered and **capped**, with the cap set from config. This is an
+enhanced fork of upstream [omec-project/smf](https://github.com/omec-project/smf); the
+original project README is preserved as [`README-upstream.md`](README-upstream.md), and the
+full technical write-up is in [`URR-SUPPORT.md`](URR-SUPPORT.md).
 
-Compliance of the 5G Network functions can be found at [5G Compliance](https://docs.sd-core.opennetworking.org/main/overview/3gpp-compliance-5g.html)
+> Part of the **SD-Core × eUPF** integration. Companion UPF fork:
+> [TOSSI-Foundation/eUPF](https://github.com/TOSSI-Foundation/eUPF).
 
-## SMF flow diagram
+---
 
-![SMF Flow Diagram](/docs/images/README-SMF.png)
+## What this fork adds
 
-## Dynamic Network configuration (via webconsole)
+Stock SD-Core installed **no URR** - its usage-reporting path was a stub, so a URR-capable
+UPF was never asked to meter anything. This fork closes that loop:
 
-SMF polls the webconsole every 5 seconds to fetch the latest SNssaiInfo and UserPlaneInformation configuration.
+- **Installs a `CreateURR`** on the downlink PDR at PDU-session establishment (Measurement
+  Method, Reporting Triggers, Volume Threshold, Volume Quota).
+- **Config-driven** via `smfcfg` → `configuration.urr` - change the cap without a rebuild.
+- **Per-subscriber persistent accounting** - consumes the URR **Usage Reports** from the UPF,
+  keeps a running `usedBytes` per **SUPI** in MongoDB (`sdcore_smf` → `smf.data.subUsage`),
+  and installs **`quota = cap - used`** on the next attach. A new session / new IP therefore
+  **does not reset** the cap (identity is the SIM-authenticated SUPI, not the IP).
 
-### Setting Up Polling
+Files: `factory/config.go`, `context/pfcp_rules.go`, `context/upf.go`, `context/datapath.go`,
+`context/urr_usage.go`, `pfcp/message/build.go`, `pfcp/adapter/adapter.go`,
+`pfcp/handler/handler.go`. Full detail: [`URR-SUPPORT.md`](URR-SUPPORT.md).
 
-Include the `webuiUri` of the webconsole in the configuration file
+## Architecture
+
+The SMF is the control plane: it programs the UPF over **N4/PFCP** (bridged by the
+**upf-adapter**), installs the URR, consumes Usage Reports, and keeps the per-subscriber
+balance.
+
+```mermaid
+sequenceDiagram
+  participant SMF
+  participant ADP as upf-adapter
+  participant UPF as eUPF (XDP)
+  SMF->>SMF: quota = cap - used  (used = per-SUPI total)
+  SMF->>ADP: PFCP Session Establishment (CreatePDR + CreateURR threshold/quota)
+  ADP->>UPF: N4 · PFCP
+  UPF-->>ADP: Usage Report (threshold / quota / final on deletion)
+  ADP-->>SMF: report
+  SMF->>SMF: credit delta to per-SUPI usedBytes (MongoDB)
+  Note over SMF: next attach installs quota = cap - used, so the cap survives re-attach
 ```
+
+## Configuration
+
+```yaml
 configuration:
-  ...
-  webuiUri: https://webui:5001 # or http://webui:5001
-  ...
+  urr:
+    enable: true
+    volumeThresholdBytes: 943718400    # 900 MiB  (early-warning report)
+    volumeQuotaBytes:    1073741824    # 1 GiB    (hard cap)
 ```
-The scheme (http:// or https://) must be explicitly specified. If no parameter is specified,
-SMF will use `http://webui:5001` by default.
+Requires `enableUPFAdapter: true` (SD-Core deployment) so PFCP is bridged to the UPF.
 
-### HTTPS Support
+## Build & deploy
 
-If the webconsole is served over HTTPS and uses a custom or self-signed certificate,
-you must install the root CA certificate into the trust store of the SMF environment.
+```bash
+# build the SMF image
+docker build -t sdcore-smf:release .
 
-Check the official guide for installing root CA certificates on Ubuntu:
-[Install a Root CA Certificate in the Trust Store](https://documentation.ubuntu.com/server/how-to/security/install-a-root-ca-certificate-in-the-trust-store/index.html)
+# import into the cluster's containerd (RKE2) and roll it out
+docker save sdcore-smf:release | sudo ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images import -
+kubectl -n <ns> set image deploy/smf smf=docker.io/library/sdcore-smf:release
+```
+Apply the `smfcfg` URR block above, then re-establish the PFCP association (restart the
+**upf-adapter**, then the **smf** - the SMF caches the UPF IP).
 
-## Supported Features
-1. Supports PDU Session Establishment, Modification, Release
-2. N2/X2 handover
-3. End Marker Indication to UPF
-4. PfcpSessionReport
-5. N1N2MessageTransferFailureNotification handling Callback handling
-6. Slice based UPF selection
-7. UE address pool per Slice
-8. PFCP heartbeat towards UPF
-9. UE IP-Address allocation via UPF
-10. QoS call flows in SMF to handle PCC rules in Create Session Policy Response and installing those rules in UPF & UE
-11. High Availability and Cloud Native support (scale up/down number of instances and subscriber store in Database)
-12. UPF-Adapter for PFCP registration of multiple SMF instances with the same node id to any UPF
-13. Keep-alive support with respect to NRF
-14. Transaction queueing for the same PDU session
-15. SMF metrics available via metric-func to 5g Grafana dashboard
-16. Static IP-address provision via configuration
+## Operations (per-subscriber usage store)
 
-## SMF supports wide range of error handling
+`sdcore_smf` → `smf.data.subUsage` (`{supi, usedBytes}`). Applies on the UE's next attach:
+```bash
+M(){ kubectl -n <ns> exec mongodb-0 -c mongodb -- mongosh sdcore_smf --quiet --eval "$1"; }
+M 'db["smf.data.subUsage"].find({},{_id:0}).forEach(d=>print(d.supi+" = "+(d.usedBytes/1048576).toFixed(1)+" MB"))'   # view
+M 'db["smf.data.subUsage"].updateOne({supi:"imsi-..."},{$inc:{usedBytes:-104857600}})'  # top up 100 MB
+M 'db["smf.data.subUsage"].deleteMany({})'                                              # reset all
+```
 
-This includes some of the handling as listed below:
-1. UPF Connection Management:
-- Implements automatic UPF reconnection mechanism when UPF restarts
-- Maintains PFCP heartbeat monitoring towards UPF for connection health checks
-2. PFCP Protocol Handling:
-- Implements transaction timeout controls to prevent indefinite wait states
-- Manages PFCP session lifecycle and termination
-3. Service-Based Interface (SBI) Management:
-- Handles SBI message timeouts with proper error recovery
-- Implements retry mechanisms for failed operations
-4. NRF Integration:
-- Supports dynamic registration updates with NRF
-- Implements automatic retry logic for NRF registration when service is unavailable
-- Maintains NRF connection through heartbeat service
-5. Configuration Management:
-- Implements resilient configuration polling for Webconsole config server
-- Includes automatic retry mechanism for configuration service availability
+## Credits
 
-## How to use SMF
+Built on the **SD-Core SMF** from the **OMEC project / Open Networking Foundation** (Aether
+SD-Core) - https://github.com/omec-project/smf. Thanks to the SD-Core maintainers and
+contributors. This repository is an enhanced fork; the upstream README is preserved as
+[`README-upstream.md`](README-upstream.md), and its Apache-2.0 license and copyright headers
+are retained.
 
-Refer to the [SD-Core documentation](https://docs.sd-core.opennetworking.org/main/index.html)
-
-## Reach out to us through
-
-1. #sdcore-dev channel in [Aether Community Slack](https://aether5g-project.slack.com)
-2. Raise Github [issues](https://github.com/omec-project/smf/issues/new)
+## References
+- Upstream SD-Core SMF - https://github.com/omec-project/smf
+- eUPF fork - https://github.com/TOSSI-Foundation/eUPF · aether-onramp - https://github.com/opennetworkinglab/aether-onramp
+- 3GPP **TS 29.244** (PFCP: PDR/FAR/QER/URR)
+- Technical write-up: [`URR-SUPPORT.md`](URR-SUPPORT.md) · Upstream README: [`README-upstream.md`](README-upstream.md)

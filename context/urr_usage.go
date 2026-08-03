@@ -2,7 +2,7 @@
 //
 // Per-subscriber (SUPI) persistent volume accounting.
 //
-// The URR the SMF installs on the UPF enforces a quota per *PDU session* — its
+// The URR the SMF installs on the UPF enforces a quota per *PDU session* - its
 // counter starts at 0 every time a session is created. On its own that lets a
 // subscriber reset their data cap simply by re-attaching (e.g. airplane mode
 // off/on), because a new session = a fresh URR = a fresh 0.
