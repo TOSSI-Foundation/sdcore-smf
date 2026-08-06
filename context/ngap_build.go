@@ -7,6 +7,8 @@ package context
 import (
 	"encoding/binary"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/omec-project/ngap/v2/aper"
 	"github.com/omec-project/ngap/v2/ngapConvert"
@@ -146,11 +148,22 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 		qosAddFlows = ctx.SmPolicyData.SmCtxtQosData.QosData
 	}
 
-	// PCF has provided some update
+	// PCF has provided some update: MERGE the added flows into the existing
+	// context flows so the default session flow (QFI 1, carries SIP) is never
+	// dropped from the setup. Overwriting with only the add-delta made a
+	// re-attach map the dedicated voice flow onto the default DRB, killing
+	// downlink signalling to the UE.
 	if len(ctx.SmPolicyUpdates) > 0 {
 		smPolicyUpdates := ctx.SmPolicyUpdates[0]
 		if smPolicyUpdates.QosFlowUpdate != nil && smPolicyUpdates.QosFlowUpdate.GetAddQosFlowUpdate() != nil {
-			qosAddFlows = smPolicyUpdates.QosFlowUpdate.GetAddQosFlowUpdate()
+			merged := map[string]*models.QosData{}
+			for k, v := range qosAddFlows {
+				merged[k] = v
+			}
+			for k, v := range smPolicyUpdates.QosFlowUpdate.GetAddQosFlowUpdate() {
+				merged[k] = v
+			}
+			qosAddFlows = merged
 		}
 	}
 
@@ -253,6 +266,71 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 	}
 }
 
+// bitRateToBps converts a PCF bit-rate string (e.g. "42.000000 Kbps") to bits/sec.
+func bitRateToBps(v string) int64 {
+	fields := strings.Fields(v)
+	if len(fields) < 2 {
+		return 0
+	}
+	val, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return 0
+	}
+	switch fields[1] {
+	case "bps":
+		return int64(val)
+	case "Kbps":
+		return int64(val * 1e3)
+	case "Mbps":
+		return int64(val * 1e6)
+	case "Gbps":
+		return int64(val * 1e9)
+	}
+	return int64(val)
+}
+
+func nsGet(p *string) string {
+	if p != nil {
+		return *p
+	}
+	return ""
+}
+
+// buildGBRQosInformation returns the NGAP GBRQosInformation for a GBR QoS flow,
+// or nil for a non-GBR flow. 3GPP TS 38.413 requires this IE for GBR 5QIs; without
+// it srsRAN sets up the DRB with no guaranteed bitrate and the UE cannot complete
+// the VoNR QoS precondition (reports a=curr:qos local none -> SIP 580).
+func buildGBRQosInformation(qosData *models.QosData) *ngapType.GBRQosInformation {
+	if qosData == nil {
+		return nil
+	}
+	mbrDl := bitRateToBps(nsGet(qosData.MaxbrDl.Get()))
+	mbrUl := bitRateToBps(nsGet(qosData.MaxbrUl.Get()))
+	gbrDl := bitRateToBps(nsGet(qosData.GbrDl.Get()))
+	gbrUl := bitRateToBps(nsGet(qosData.GbrUl.Get()))
+	if mbrDl == 0 && mbrUl == 0 && gbrDl == 0 && gbrUl == 0 {
+		return nil
+	}
+	if gbrDl == 0 {
+		gbrDl = mbrDl
+	}
+	if gbrUl == 0 {
+		gbrUl = mbrUl
+	}
+	if mbrDl == 0 {
+		mbrDl = gbrDl
+	}
+	if mbrUl == 0 {
+		mbrUl = gbrUl
+	}
+	return &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: mbrDl},
+		MaximumFlowBitRateUL:    ngapType.BitRate{Value: mbrUl},
+		GuaranteedFlowBitRateDL: ngapType.BitRate{Value: gbrDl},
+		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: gbrUl},
+	}
+}
+
 func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error) {
 	resourceModifyRequestTransfer := ngapType.PDUSessionResourceModifyRequestTransfer{}
 
@@ -279,17 +357,62 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 	resourceModifyRequestTransfer.ProtocolIEs.List = append(resourceModifyRequestTransfer.ProtocolIEs.List, ie)
 
-	// QoS Flow Modify Request List
-	// use Default 5qi, arp
-	// TODO: Get QFI from PCF/UDM
-	arpPreemptCap := ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
-	if sessRule.AuthDefQos.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
-		arpPreemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
+	// QoS Flow Add/Modify Request List - iterate PCF-added flows (dedicated voice bearer)
+	var qosAddFlows map[string]*models.QosData
+	if len(ctx.SmPolicyUpdates) > 0 {
+		smPolicyUpdates := ctx.SmPolicyUpdates[0]
+		if smPolicyUpdates.QosFlowUpdate != nil && smPolicyUpdates.QosFlowUpdate.GetAddQosFlowUpdate() != nil {
+			qosAddFlows = smPolicyUpdates.QosFlowUpdate.GetAddQosFlowUpdate()
+		}
 	}
 
-	arpPreemptVul := ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
-	if sessRule.AuthDefQos.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
-		arpPreemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
+	var modFlowsList []ngapType.QosFlowAddOrModifyRequestItem
+	for _, qosFlow := range qosAddFlows {
+		arp := buildAllocationAndRetentionPriority(qosFlow, sessRule)
+		modItem := ngapType.QosFlowAddOrModifyRequestItem{
+			QosFlowIdentifier: ngapType.QosFlowIdentifier{
+				Value: int64(qos.GetQosFlowIdFromQosId(qosFlow.GetQosId())),
+			},
+			QosFlowLevelQosParameters: &ngapType.QosFlowLevelQosParameters{
+				QosCharacteristics: ngapType.QosCharacteristics{
+					Present: ngapType.QosCharacteristicsPresentNonDynamic5QI,
+					NonDynamic5QI: &ngapType.NonDynamic5QIDescriptor{
+						FiveQI: ngapType.FiveQI{Value: int64(qosFlow.GetVar5qi())},
+					},
+				},
+				AllocationAndRetentionPriority: arp,
+			},
+		}
+		// GBR flows (5QI 1-4/65-67/71-76) MUST carry GBRQosInformation.
+		modItem.QosFlowLevelQosParameters.GBRQosInformation = buildGBRQosInformation(qosFlow)
+		modFlowsList = append(modFlowsList, modItem)
+	}
+
+	if len(modFlowsList) == 0 {
+		arpPreemptCap := ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
+		if sessRule.AuthDefQos.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+			arpPreemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
+		}
+		arpPreemptVul := ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
+		if sessRule.AuthDefQos.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+			arpPreemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
+		}
+		modFlowsList = append(modFlowsList, ngapType.QosFlowAddOrModifyRequestItem{
+			QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(sessRule.AuthDefQos.GetVar5qi())},
+			QosFlowLevelQosParameters: &ngapType.QosFlowLevelQosParameters{
+				QosCharacteristics: ngapType.QosCharacteristics{
+					Present: ngapType.QosCharacteristicsPresentNonDynamic5QI,
+					NonDynamic5QI: &ngapType.NonDynamic5QIDescriptor{
+						FiveQI: ngapType.FiveQI{Value: int64(sessRule.AuthDefQos.GetVar5qi())},
+					},
+				},
+				AllocationAndRetentionPriority: ngapType.AllocationAndRetentionPriority{
+					PriorityLevelARP: ngapType.PriorityLevelARP{Value: int64(sessRule.AuthDefQos.Arp.GetPriorityLevel())},
+					PreEmptionCapability: ngapType.PreEmptionCapability{Value: arpPreemptCap},
+					PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: arpPreemptVul},
+				},
+			},
+		})
 	}
 
 	ie = ngapType.PDUSessionResourceModifyRequestTransferIEs{}
@@ -298,37 +421,9 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	ie.Value = ngapType.PDUSessionResourceModifyRequestTransferIEsValue{
 		Present: ngapType.PDUSessionResourceModifyRequestTransferIEsPresentQosFlowAddOrModifyRequestList,
 		QosFlowAddOrModifyRequestList: &ngapType.QosFlowAddOrModifyRequestList{
-			List: []ngapType.QosFlowAddOrModifyRequestItem{
-				{
-					QosFlowIdentifier: ngapType.QosFlowIdentifier{
-						Value: int64(sessRule.AuthDefQos.GetVar5qi()), // DefaultNonGBR5QI,
-					},
-					QosFlowLevelQosParameters: &ngapType.QosFlowLevelQosParameters{
-						QosCharacteristics: ngapType.QosCharacteristics{
-							Present: ngapType.QosCharacteristicsPresentNonDynamic5QI,
-							NonDynamic5QI: &ngapType.NonDynamic5QIDescriptor{
-								FiveQI: ngapType.FiveQI{
-									Value: int64(sessRule.AuthDefQos.GetVar5qi()), // DefaultNonGBR5QI,
-								},
-							},
-						},
-						AllocationAndRetentionPriority: ngapType.AllocationAndRetentionPriority{
-							PriorityLevelARP: ngapType.PriorityLevelARP{
-								Value: int64(sessRule.AuthDefQos.Arp.GetPriorityLevel()), // 15,
-							},
-							PreEmptionCapability: ngapType.PreEmptionCapability{
-								Value: arpPreemptCap, // ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption,
-							},
-							PreEmptionVulnerability: ngapType.PreEmptionVulnerability{
-								Value: arpPreemptVul, // ngapType.PreEmptionVulnerabilityPresentNotPreEmptable,
-							},
-						},
-					},
-				},
-			},
+			List: modFlowsList,
 		},
 	}
-
 	resourceModifyRequestTransfer.ProtocolIEs.List = append(resourceModifyRequestTransfer.ProtocolIEs.List, ie)
 
 	// Encode

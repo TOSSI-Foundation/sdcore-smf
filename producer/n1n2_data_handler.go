@@ -134,7 +134,28 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			}
 			return err
 		}
+		smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP received uplink N1 SM msg type=%d (200=ModifyReq 203=ModifyCmd 204=ModifyComplete 202=ModifyReject 205=ModifyCmdReject 209=RelReq 211=RelComplete)", m.GsmHeader.GetMessageType())
 		switch m.GsmHeader.GetMessageType() {
+		case nas.MsgTypePDUSessionModificationComplete:
+			smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE ACCEPTED dedicated-bearer/QoS modification: PDUSessionModificationComplete supi=%s pduSessId=%d", smContext.Supi, smContext.PDUSessionID)
+		case nas.MsgTypePDUSessionModificationReject:
+			if m.PDUSessionModificationReject != nil {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE REJECTED modification: PDUSessionModificationReject supi=%s pduSessId=%d 5GSMCause=0x%02x", smContext.Supi, smContext.PDUSessionID, m.PDUSessionModificationReject.Cause5GSM.GetCauseValue())
+			} else {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE REJECTED modification: PDUSessionModificationReject supi=%s pduSessId=%d (reject msg body nil)", smContext.Supi, smContext.PDUSessionID)
+			}
+		case nas.MsgTypePDUSessionModificationCommandReject:
+			if m.PDUSessionModificationCommandReject != nil {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE sent PDUSessionModificationCommandReject supi=%s pduSessId=%d 5GSMCause=0x%02x", smContext.Supi, smContext.PDUSessionID, m.PDUSessionModificationCommandReject.Cause5GSM.GetCauseValue())
+			} else {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE sent PDUSessionModificationCommandReject supi=%s pduSessId=%d (body nil)", smContext.Supi, smContext.PDUSessionID)
+			}
+		case nas.MsgTypeStatus5GSM:
+			if m.Status5GSM != nil {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE sent 5GSM STATUS (rejected our modification cmd) supi=%s pduSessId=%d 5GSMCause=0x%02x (0x54=syntactical err in QoS op, 0x5f=semantically incorrect, 0x60=invalid mandatory info, 0x63=IE non-existent, 0x64=conditional IE err)", smContext.Supi, smContext.PDUSessionID, m.Status5GSM.Cause5GSM.GetCauseValue())
+			} else {
+				smContext.SubPduSessLog.Warnf("SMFDBG2-N1RESP UE sent 5GSM STATUS supi=%s pduSessId=%d (body nil)", smContext.Supi, smContext.PDUSessionID)
+			}
 		case nas.MsgTypePDUSessionReleaseRequest:
 			smContext.SubPduSessLog.Infof("PDUSessionSMContextUpdate, N1 Msg PDU Session Release Request received")
 			pduSessIDRelReq := int32(m.PDUSessionReleaseRequest.GetPDUSessionID())

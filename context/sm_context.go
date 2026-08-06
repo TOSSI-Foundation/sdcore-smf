@@ -598,12 +598,15 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 
 // SelectedSessionRule - return the SMF selected session rule for this SM Context
 func (smContext *SMContext) SelectedSessionRule() *models.SessionRule {
-	// Policy update in progress
-	if len(smContext.SmPolicyUpdates) > 0 {
+	// Policy update in progress: prefer the update's active session rule, but fall
+	// back to the established active rule when the update only changes PCC rules
+	// (SessRuleUpdate/ActiveSessRule nil, e.g. an Rx/N5 dedicated-bearer add) so the
+	// PDU-session AMBR is preserved for the N2 modify.
+	if len(smContext.SmPolicyUpdates) > 0 && smContext.SmPolicyUpdates[0].SessRuleUpdate != nil &&
+		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule != nil {
 		return smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule
-	} else {
-		return smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule
 	}
+	return smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule
 }
 
 func (smContextState SMContextState) String() string {

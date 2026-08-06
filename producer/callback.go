@@ -49,6 +49,9 @@ func HandleSMPolicyUpdateNotify(eventData interface{}) error {
 	// Derive QoS change(compare existing vs received Policy Decision)
 	policyUpdates := qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, pcfPolicyDecision)
 	smContext.SmPolicyUpdates = append(smContext.SmPolicyUpdates, policyUpdates)
+	dbgPccA, dbgPccM, dbgPccD := policyUpdates.PccRuleUpdate.DbgCounts()
+	dbgQfA, dbgQfM, dbgQfD := policyUpdates.QosFlowUpdate.DbgCounts()
+	logger.QosLog.Warnf("SMFDBG2-POLICY HandleSMPolicyUpdateNotify supi=%s pduSessId=%d PccRuleUpdate(add=%d mod=%d del=%d) QosFlowUpdate(add=%d mod=%d del=%d)", smContext.Supi, smContext.PDUSessionID, dbgPccA, dbgPccM, dbgPccD, dbgQfA, dbgQfM, dbgQfD)
 
 	// Update UPF
 	// TODO
@@ -58,19 +61,20 @@ func HandleSMPolicyUpdateNotify(eventData interface{}) error {
 
 	// Form N1/N2 Msg based on QoS Change and Trigger N1/N2 Msg
 	if err := BuildAndSendQosN1N2TransferMsg(smContext); err != nil {
-		// smContext.CommitSmPolicyDecision(false)
+		logger.QosLog.Warnf("SMFDBG2-ABORT modification aborted (BuildAndSendQosN1N2TransferMsg) supi=%s pduSessId=%d reason=%v", smContext.Supi, smContext.PDUSessionID, err)
+		smContext.CommitSmPolicyDecision(false)
 		// Send error rsp to PCF
 		httpResponse.Status = http.StatusBadRequest
 		txn.Err = err
 		return err
 	}
 
-	// N1N2 and UPF update Success
-	// Commit SM Policy Decision to SM Context
-	// TODO
-	// smContext.SMLock.Lock()
-	// defer smContext.SMLock.Unlock()
-	// smContext.CommitSmPolicyDecision(true)
+	// N1N2 and UPF update Success — commit the sent SM Policy Decision into the SM
+	// context and POP SmPolicyUpdates[0]. Without this the slice grows and every
+	// NAS/N2 builder keeps reading the FIRST call's stale decision -> only the first
+	// call after (re)attach works, then the UE must re-register to reset. Also lets
+	// GetQosFlowDescUpdate/GetPccRulesUpdate diff correctly so flows aren't re-added.
+	smContext.CommitSmPolicyDecision(true)
 	return nil
 }
 
@@ -85,7 +89,7 @@ func BuildAndSendQosN1N2TransferMsg(smContext *smfContext.SMContext) error {
 		SmInfo: &models.N2SmInformation{
 			PduSessionId: smContext.PDUSessionID,
 			N2InfoContent: &models.N2InfoContent{
-				NgapIeType: models.NGAPIETYPE_PDU_RES_SETUP_REQ.Ptr(),
+				NgapIeType: models.NGAPIETYPE_PDU_RES_MOD_REQ.Ptr(),
 				NgapData: models.RefToBinaryData{
 					ContentId: "N2SmInformation",
 				},
@@ -108,6 +112,7 @@ func BuildAndSendQosN1N2TransferMsg(smContext *smfContext.SMContext) error {
 	n1n2Request.JsonData.SetPduSessionId(smContext.PDUSessionID)
 
 	// N1 Msg
+	dbgN1Len := 0
 	if smNasBuf, err1 := smfContext.BuildGSMPDUSessionModificationCommand(smContext); err1 != nil {
 		logger.PduSessLog.Errorf("build GSM BuildGSMPDUSessionModificationCommand failed: %s", err1.Error())
 		return err1
@@ -119,6 +124,7 @@ func BuildAndSendQosN1N2TransferMsg(smContext *smfContext.SMContext) error {
 		} else {
 			n1n2Request.BinaryDataN1Message = &tmpFile
 			n1n2Request.JsonData.N1MessageContainer = n1MsgContainer
+			dbgN1Len = len(smNasBuf)
 		}
 	}
 
@@ -138,6 +144,7 @@ func BuildAndSendQosN1N2TransferMsg(smContext *smfContext.SMContext) error {
 		}
 	}
 
+	logger.PduSessLog.Warnf("SMFDBG2-N1N2 QoS N1N2 transfer sending supi=%s pduSessId=%d n1SmMsgLen=%d", smContext.Supi, smContext.PDUSessionID, dbgN1Len)
 	smContext.SubPduSessLog.Infoln("QoS N1N2 transfer initiated")
 	apiN1N2MessageTransferRequest := smContext.
 		CommunicationClient.
@@ -156,12 +163,14 @@ func BuildAndSendQosN1N2TransferMsg(smContext *smfContext.SMContext) error {
 		N1N2MessageTransferExecute(apiN1N2MessageTransferRequest)
 	if err != nil {
 		smContext.SubPfcpLog.Warnf("send N1N2Transfer failed, %v", err.Error())
+		logger.PduSessLog.Warnf("SMFDBG2-N1N2 QoS N1N2 transfer FAILED supi=%s pduSessId=%d reason=%v", smContext.Supi, smContext.PDUSessionID, err)
 		return err
 	}
 	if rspData.GetCause() == models.N1N2MESSAGETRANSFERCAUSE_N1_MSG_NOT_TRANSFERRED {
 		smContext.SubPfcpLog.Errorf("N1N2MessageTransfer failure, %v", rspData.Cause)
 		return fmt.Errorf("N1N2MessageTransfer failure, %v", rspData.Cause)
 	}
+	logger.PduSessLog.Warnf("SMFDBG2-N1N2 QoS N1N2 transfer SUCCESS supi=%s pduSessId=%d cause=%v", smContext.Supi, smContext.PDUSessionID, rspData.GetCause())
 	smContext.SubPduSessLog.Infoln("QoS N1N2 Transfer completed")
 	return nil
 }
