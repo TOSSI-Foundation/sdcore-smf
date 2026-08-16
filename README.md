@@ -1,94 +1,104 @@
-<!--
-SPDX-FileCopyrightText: 2025 Canonical Ltd
-SPDX-FileCopyrightText: 2022-present Intel Corporation
-SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
-Copyright 2019 free5GC.org
+# sdcore-smf — IMS-enabled
 
-SPDX-License-Identifier: Apache-2.0
--->
-[![Go Report Card](https://goreportcard.com/badge/github.com/omec-project/smf)](https://goreportcard.com/report/github.com/omec-project/smf)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/omec-project/smf/badge)](https://scorecard.dev/viewer/?uri=github.com/omec-project/smf)
+A fork of [omec-project/smf](https://github.com/omec-project/smf) at tag **v4.1.0**, carrying the
+changes that let SD-Core establish and tear down the dedicated GBR bearers an IMS voice or video call
+requires.
 
-# SMF
+Branch `setu-ims-rel1` is the SETU IMS Release 1 line. The first commit on it is the unmodified
+upstream tree, so `git diff <baseline>..HEAD` shows exactly what we changed and nothing else.
 
-SMF is a session management function in 5G architecture and acts as the anchor
-point to communicate with UPF (User Plane Function). SD-Core SMF supports
-interaction with multiple UPFs. SMF supports handling dynamic slice
-configuration, removal and modification.
+## Why
 
-Compliance of the 5G Network functions can be found at [5G Compliance](https://docs.sd-core.opennetworking.org/main/overview/3gpp-compliance-5g.html)
+A 5G standalone core routes data well. Ask it for a phone call and the gaps appear: the handset has
+no way to discover the IMS, an AF-triggered policy update never reaches the SMF, and even when it
+does, the NAS message the SMF builds is one a commercial handset rejects outright.
 
-## SMF flow diagram
+None of that is a defect in the SMF's own terms. It is simply that IMS interworking was never wired
+up. This branch wires it up.
 
-![SMF Flow Diagram](/docs/images/README-SMF.png)
+## What changed
 
-## Dynamic Network configuration (via webconsole)
+14 files modified, 1 added — 38 hunks, +404 / −80.
 
-SMF polls the webconsole every 5 seconds to fetch the latest SNssaiInfo and UserPlaneInformation configuration.
+| Area | Files |
+|---|---|
+| P-CSCF discovery | `factory/config.go` · `context/pco.go` · `context/gsm_build.go` · `context/gsm_handler.go` |
+| Receiving the policy update | `callback/routers.go` · `consumer/sm_policy.go` |
+| QoS rules and flows | `qos/qos_rule.go` · `qos/qos_flow.go` · `qos/pcc_rule.go` · `qos/session_rule.go` |
+| NGAP and policy state | `context/ngap_build.go` · `producer/callback.go` · `producer/n1n2_data_handler.go` · `context/sm_context.go` |
+| SBI transport | `insecure_tls.go` *(new)* |
 
-### Setting Up Polling
+`go.mod` and `go.sum` are **byte-identical to upstream v4.1.0**, with zero `replace` directives. There
+is no forked `openapi`, `nas` or `ngap`. Moving to a newer upstream tag is a rebase, not a
+re-derivation.
 
-Include the `webuiUri` of the webconsole in the configuration file
-```
+## The changes in detail
+
+**Telling the handset where the IMS is.** `PCSCFInfo` is read from `smfcfg.yaml` and returned to the
+UE inside PCO container `0x000C` during PDU Session Establishment. Without it the handset has no
+P-CSCF address and never sends a REGISTER.
+
+**Receiving an AF-triggered update at all.** The PCF posts N5-triggered SM-policy updates to the bare
+`NotificationUri` with no `/update` suffix. Stock routing has no such route, so the request is a 404
+and the dedicated bearer is never requested. `callback/routers.go` registers it.
+
+**Binding to the right subscriber.** The GPSI is forwarded in the SM policy create, so the PCF can
+associate an Rx/N5 app-session with the correct subscriber rather than falling back to the first UE
+in its map — which put two handsets on one SUPI.
+
+**Building a NAS message a handset accepts.** This is the largest cluster, and every item is a
+specific 5GSM reject cause observed on a commercial device:
+
+- The PTI must be **0** for a network-initiated modification. Reusing the establishment PTI drew
+  cause #47 and no bearer, surfacing as SIP 580.
+- A `PccRuleId-<n>` must not parse to 0, which is a reserved QoS Rule Identifier the UE rejects.
+- A media flow arrives as two `FlowInfo`s that are reverses of one another. Emitted separately they
+  produce two filters with identical component values and draw cause #44; they must collapse into one
+  bidirectional filter.
+- Packet filters need unique 4-bit identifiers or they all land on 0 and draw cause #45.
+- The local address must be omitted — standard VoLTE/VoNR filters leave the local side implicit.
+- An `IPFilterRule` is written network-side while NAS filters are written UE-side, so uplink flows
+  need local and remote swapped or the handset cannot bind its uplink media.
+
+**Guaranteed bitrate on the radio.** `GBRQosInformation` is required by TS 38.413 for GBR 5QIs.
+Without it the DRB comes up with no guaranteed bitrate, the UE cannot complete its QoS precondition,
+and the call dies at `580 Precondition Failure`.
+
+**Keeping policy state honest across calls.** The sent decision is committed into the SM context and
+popped, so builders stop re-reading the first call's stale decision; the PDU-session AMBR survives a
+rule-only update; and rule deletion is detected by absence, because the PCF signals removal by
+dropping a rule rather than nulling it. Together these are why the *second* call on a subscriber works
+without re-attaching.
+
+## Configuration
+
+Two settings, both in `smfcfg.yaml`:
+
+```yaml
 configuration:
-  ...
-  webuiUri: https://webui:5001 # or http://webui:5001
-  ...
+  pcscfInfos:
+    ipv4: <address of your P-CSCF>
+  staticIpInfo:
+    - imsi-<IMSI>: <address>
 ```
-The scheme (http:// or https://) must be explicitly specified. If no parameter is specified,
-SMF will use `http://webui:5001` by default.
 
-### HTTPS Support
+The P-CSCF address is what the UE receives in the PCO. The static addressing matters because the PCF
+binds an app-session to a PDU session by exact UE IPv4 match.
 
-If the webconsole is served over HTTPS and uses a custom or self-signed certificate,
-you must install the root CA certificate into the trust store of the SMF environment.
+## Building
 
-Check the official guide for installing root CA certificates on Ubuntu:
-[Install a Root CA Certificate in the Trust Store](https://documentation.ubuntu.com/server/how-to/security/install-a-root-ca-certificate-in-the-trust-store/index.html)
+```bash
+make docker-build
+```
 
-## Supported Features
-1. Supports PDU Session Establishment, Modification, Release
-2. N2/X2 handover
-3. End Marker Indication to UPF
-4. PfcpSessionReport
-5. N1N2MessageTransferFailureNotification handling Callback handling
-6. Slice based UPF selection
-7. UE address pool per Slice
-8. PFCP heartbeat towards UPF
-9. UE IP-Address allocation via UPF
-10. QoS call flows in SMF to handle PCC rules in Create Session Policy Response and installing those rules in UPF & UE
-11. High Availability and Cloud Native support (scale up/down number of instances and subscriber store in Database)
-12. UPF-Adapter for PFCP registration of multiple SMF instances with the same node id to any UPF
-13. Keep-alive support with respect to NRF
-14. Transaction queueing for the same PDU session
-15. SMF metrics available via metric-func to 5g Grafana dashboard
-16. Static IP-address provision via configuration
+Standard upstream tooling against the pinned `go.mod`. Nothing here needs a private module, a vendor
+directory, or a patched shared library.
 
-## SMF supports wide range of error handling
+## Verified
 
-This includes some of the handling as listed below:
-1. UPF Connection Management:
-- Implements automatic UPF reconnection mechanism when UPF restarts
-- Maintains PFCP heartbeat monitoring towards UPF for connection health checks
-2. PFCP Protocol Handling:
-- Implements transaction timeout controls to prevent indefinite wait states
-- Manages PFCP session lifecycle and termination
-3. Service-Based Interface (SBI) Management:
-- Handles SBI message timeouts with proper error recovery
-- Implements retry mechanisms for failed operations
-4. NRF Integration:
-- Supports dynamic registration updates with NRF
-- Implements automatic retry logic for NRF registration when service is unavailable
-- Maintains NRF connection through heartbeat service
-5. Configuration Management:
-- Implements resilient configuration polling for Webconsole config server
-- Includes automatic retry mechanism for configuration service availability
+VoNR on 5QI-1 and video on 5QI-2, established and released end to end on commercial handsets over
+real radio, against a Kamailio IMS bridged by [SETU](https://github.com/coranlabs/SETU).
 
-## How to use SMF
+## Licence
 
-Refer to the [SD-Core documentation](https://docs.sd-core.opennetworking.org/main/index.html)
-
-## Reach out to us through
-
-1. #sdcore-dev channel in [Aether Community Slack](https://aether5g-project.slack.com)
-2. Raise Github [issues](https://github.com/omec-project/smf/issues/new)
+Apache-2.0, as upstream. See `LICENSE` and `NOTICE`.
